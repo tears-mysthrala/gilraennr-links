@@ -20,6 +20,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      twitch: ${{ steps.twitch.outputs.twitch }}
+      checked-at: ${{ steps.twitch.outputs.checked-at }}
     steps:
       - name: Check out channel configuration
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,6 +36,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check --quiet "yt-dlp==2026.8.19"
 
       - name: Probe the primary Twitch channel
+        id: twitch
         shell: bash
         run: |
           set -euo pipefail
@@ -79,25 +83,8 @@ jobs:
           twitch_url="$(channel_url twitch)"
           twitch="$(probe "$twitch_url")"
 
-          mkdir -p live-status
-          jq -n \
-            --arg checkedAt "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-            --arg twitch "$twitch" \
-            '{
-              version: 1,
-              checkedAt: $checkedAt,
-              probes: {
-                twitch: $twitch
-              }
-            }' > live-status/probes.json
-
-      - name: Pass the probe result to the publisher
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: live-status
-          path: live-status/probes.json
-          if-no-files-found: error
-          retention-days: 1
+          checked_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          printf 'twitch=%s\nchecked-at=%s\n' "$twitch" "$checked_at" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: probe
@@ -106,18 +93,41 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download the isolated probe result
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: live-status
-          path: live-status
-
       - name: Publish a bounded status snapshot
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TWITCH_PROBE: ${{ needs.probe.outputs.twitch }}
+          PROBE_CHECKED_AT: ${{ needs.probe.outputs.checked-at }}
         shell: bash
         run: |
           set -euo pipefail
+
+          twitch_probe="${TWITCH_PROBE:-}"
+          case "$twitch_probe" in
+            online|offline|unknown) ;;
+            *) echo "Invalid Twitch probe status." >&2; exit 1 ;;
+          esac
+
+          checked_at="${PROBE_CHECKED_AT:-}"
+          timestamp_format='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          if [[ ! "$checked_at" =~ $timestamp_format || "$checked_at" == 0000-* ]] ||
+             ! canonical="$(date -u -d "$checked_at" +'%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" ||
+             [[ "$checked_at" != "$canonical" ]]; then
+            echo "Invalid Twitch probe timestamp." >&2
+            exit 1
+          fi
+
+          # A delayed publisher or a rerun must not renew an expired observation.
+          checked_epoch="$(date -u -d "$checked_at" +%s)"
+          now="$(date -u +%s)"
+          ttl=$((30 * 60))
+          if [[ "$twitch_probe" == online ]]; then
+            ttl=$((45 * 60))
+          fi
+          if (( checked_epoch > now + 60 || checked_epoch + ttl <= now )); then
+            echo "Invalid Twitch probe age." >&2
+            exit 1
+          fi
 
           repository="$GITHUB_REPOSITORY"
           branch="status"
@@ -139,6 +149,13 @@ jobs:
             current="$(jq -r '.content' <<<"$metadata" | tr -d '\n' | base64 --decode)"
           fi
 
+          # A publisher retry can arrive after a newer probe has already won.
+          last_check="$(jq -r '.checkedAt // empty' <<<"$current")"
+          if [[ -n "$last_check" && ! "$checked_at" > "$last_check" ]]; then
+            echo "Status already covers this observation." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           resolve_probe() {
             case "$1" in
               online) printf 'true' ;;
@@ -146,8 +163,6 @@ jobs:
               *) printf '%s' "$2" ;;
             esac
           }
-
-          twitch_probe="$(jq -r '.probes.twitch' live-status/probes.json)"
 
           twitch="$(resolve_probe "$twitch_probe" "$(jq -r '.platforms.twitch // false' <<<"$current")")"
 
@@ -184,18 +199,14 @@ jobs:
             exit 0
           fi
 
-          checked_at="$(jq -r '.checkedAt' live-status/probes.json)"
           expires_at=""
           if [[ "$confirmed_state" == true ]]; then
-            if [[ "$online" == true ]]; then
-              expires_at="$(date -u -d '+45 minutes' +'%Y-%m-%dT%H:%M:%SZ')"
-            else
-              expires_at="$(date -u -d '+30 minutes' +'%Y-%m-%dT%H:%M:%SZ')"
-            fi
+            expires_at="$(date -u -d "@$((checked_epoch + ttl))" +'%Y-%m-%dT%H:%M:%SZ')"
           else
             expires_at="$(jq -r '.expiresAt // empty' <<<"$current")"
           fi
 
+          mkdir -p live-status
           jq -n \
             --arg checkedAt "$checked_at" \
             --arg expiresAt "$expires_at" \
